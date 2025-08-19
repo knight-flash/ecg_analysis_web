@@ -1,7 +1,7 @@
 from flask import Blueprint, request, jsonify
 from app.services.zhipuai_client import get_glm_response
 from app.toolkit.metric_tools import AVAILABLE_TOOLS
-from app.state import SESSIONS
+from app.state import get_session
 import json
 from app.config import ZHIPU_API_TOKEN, GLM_API_URL, GLM_MODEL_NAME
 import requests
@@ -15,8 +15,8 @@ def agent_endpoint():
     session_id, user_prompt = data.get('session_id'), data.get('prompt')
 
     if not all([session_id, user_prompt]): return jsonify({"error": "请求中缺少 session_id 或 prompt"}), 400
-    if session_id not in SESSIONS: return jsonify({"error": "无效的 session_id"}), 400
-    session = SESSIONS.get(session_id)
+    session = get_session(session_id)
+    if not session: return jsonify({"error": "无效的 session_id"}), 400
     if session['status'] != 'ready':
         return jsonify({
             "error": "报告仍在生成中，请稍等片刻后再进行问答。",
@@ -109,7 +109,7 @@ def agent_endpoint():
             print("--- No tool called. Performing context-aware chat. ---")
             
             # 1. 构建包含健康数据的系统提示
-            session_data = SESSIONS.get(session_id, {})
+            # session_data = SESSIONS.get(session_id, {})
             full_analysis = session_data.get('full_analysis', {})
             # 为了简洁，我们只提取部分核心数据作为上下文
             health_index = full_analysis.get('HealthIndex', {})

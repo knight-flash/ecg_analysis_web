@@ -6,7 +6,7 @@ from flask import Blueprint, request, jsonify
 import json
 # 从我们自己的模块中导入所需的内容
 from app.utils.data_processor import process_ecg_signal_from_file
-from app.state import SESSIONS
+from app.state import get_session, set_session, update_session_status
 from app.config import HEARTVOICE_API_URL, TARGET_SAMPLING_RATE
 from app.services.zhipuai_client import get_glm_response
 
@@ -22,13 +22,14 @@ def _generate_report_and_update_status(session_id: str):
     print(f"[{time.strftime('%H:%M:%S')}] 后台报告生成任务已启动，会话ID: {session_id}")
     
     # 使用 with 语句确保即使发生错误，也能安全地访问会话
-    session = SESSIONS.get(session_id)
-    if not session:
-        print(f"[{time.strftime('%H:%M:%S')}] 错误：后台任务无法找到会话 {session_id}")
-        return
-
     try:
-        # 1. 准备用于生成报告的数据和Prompt
+        # 1. 准备数据...
+        # 【新增】需要先从 Redis 获取 session 数据来准备 prompt
+        session = get_session(session_id)
+        if not session:
+            print(f"[{time.strftime('%H:%M:%S')}] 错误：后台任务无法找到会话 {session_id}")
+            return
+        
         full_api_data = session['full_analysis']
         # 在这里可以构建一个更详细的prompt，利用我们之前创建的知识库
         prompt = (
@@ -38,21 +39,20 @@ def _generate_report_and_update_status(session_id: str):
             f"--- 分析数据摘要 ---\n{json.dumps(full_api_data, indent=2, ensure_ascii=False)}"
         )
         
-        # 2. 调用LLM服务
+               # 2. 调用LLM服务
         report_data = get_glm_response(messages=[{"role": "user", "content": prompt}])
         report_text = report_data['choices'][0]['message']['content']
         
-        # 3. 【关键】报告生成成功后，更新会话状态
-        session['report'] = report_text
-        session['status'] = 'ready' # 将状态更新为“已就绪”
+        # 3. 【关键】使用新的辅助函式一次性更新状态和报告
+        update_session_status(session_id, 'ready', report_content=report_text)
         
         print(f"[{time.strftime('%H:%M:%S')}] 报告已生成，会话 {session_id} 状态更新为 'ready'")
 
     except Exception as e:
         print(f"[{time.strftime('%H:%M:%S')}] 后台报告生成失败 for session {session_id}: {e}")
-        # 如果发生错误，也更新状态，方便前端处理
-        session['status'] = 'error'
-        session['report'] = f"AI报告生成失败，错误信息: {e}"
+        # 如果发生错误，也使用辅助函式更新状态
+        error_report = f"AI报告生成失败，错误信息: {e}"
+        update_session_status(session_id, 'error', report_content=error_report)
 
 
 @analysis_bp.route('/analyze', methods=['POST'])
@@ -81,14 +81,14 @@ def analyze_ecg():
         
         full_api_data = response_data_from_api.get('data', {})
         
-        # 步骤3: 创建会话并设置初始状态
+        # 步骤3: 创建会话并使用新的辅助函式存入 Redis
         session_id = str(uuid.uuid4())
-        SESSIONS[session_id] = {
-            'status': 'generating_report',  # 【关键点】初始状态
+        initial_session_data = {
+            'status': 'generating_report',
             'full_analysis': full_api_data,
             'report': None
         }
-        
+        set_session(session_id, initial_session_data) # <-- 使用 set_session 写入 Redis
         # 步骤4: 启动后台线程来异步生成报告
         report_thread = threading.Thread(
             target=_generate_report_and_update_status,
@@ -123,10 +123,7 @@ def analyze_ecg():
 
 @analysis_bp.route('/session-status/<session_id>', methods=['GET'])
 def get_session_status(session_id):
-    """
-    【新增】前端通过此接口轮询会话状态。
-    """
-    session = SESSIONS.get(session_id)
+    session = get_session(session_id) # <-- 使用 get_session 从 Redis 读取
     if not session:
         return jsonify({"error": "会话不存在或已过期"}), 404
     
@@ -135,5 +132,5 @@ def get_session_status(session_id):
     return jsonify({
         "session_id": session_id,
         "status": session['status'],
-        "report": session.get('report') # 如果报告已生成，则一并返回
+        "report": session.get('report')
     })

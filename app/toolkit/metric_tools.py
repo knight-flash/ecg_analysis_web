@@ -1,5 +1,5 @@
 import json
-from app.state import SESSIONS
+from app.state import get_session, set_session
 from app.services.zhipuai_client import get_glm_response
 from app.toolkit.knowledge import get_knowledge_for_prompt
 from app.config import ZHIPU_API_TOKEN, GLM_API_URL, GLM_MODEL_NAME
@@ -7,6 +7,11 @@ from app.config import ZHIPU_API_TOKEN, GLM_API_URL, GLM_MODEL_NAME
 # 例如 tool_get_specific_metric, tool_reset_session 等
 # 注意：原先的 tool_get_full_analysis_report 为方便演示，这里也只返回模拟内容
 from app.toolkit.knowledge import get_knowledge_for_prompt, get_flat_knowledge_base
+
+def del_session(session_id):
+    """從 Redis 刪除一個會話。"""
+    redis_client.delete(session_id)
+
 def tool_get_full_analysis_report(session_id: str) -> str:
     """
     工具函数：获取并生成完整的健康分析报告。
@@ -15,7 +20,7 @@ def tool_get_full_analysis_report(session_id: str) -> str:
     print(f"--- [Tool Executing] tool_get_full_analysis_report for session: {session_id} ---")
     
     # 从会话中获取数据
-    session_data = SESSIONS.get(session_id)
+    session_data = get_session(session_id)
     if not session_data or 'full_analysis' not in session_data:
         return "工具执行失败：未找到有效的分析数据。请先上传文件进行分析。"
 
@@ -50,10 +55,8 @@ def tool_get_full_analysis_report(session_id: str) -> str:
 
 
 def tool_reset_session(session_id: str) -> str:
-    """【新增】工具函数：重置或清空当前会话数据。"""
-    print(f"--- [Tool Executing] tool_reset_session for session: {session_id} ---")
-    if session_id in SESSIONS:
-        del SESSIONS[session_id]
+    if get_session(session_id): # 先檢查 session 是否存在
+        del_session(session_id) # 再從 Redis 刪除
         print(f"--- Session {session_id} has been reset. ---")
         return "会话已成功重置。您可以上传新文件开始新的分析了。"
     return "操作失败：未找到需要重置的会话。"
@@ -64,7 +67,7 @@ def tool_get_specific_metric(session_id: str, metric_name: str) -> str:
     """
     print(f"--- [Simple Tool Executing] for session: {session_id} with precise metric: '{metric_name}' ---")
     
-    session_data = SESSIONS.get(session_id)
+    session_data = get_session(session_id)
     if not session_data or 'full_analysis' not in session_data:
         return f"查询失败（{metric_name}）：未找到分析数据。"
     
