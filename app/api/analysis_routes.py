@@ -70,7 +70,7 @@ def analyze_ecg():
         # 步骤1: 调用数据处理模块处理文件
         resampled_signal, playback_waveform = process_ecg_signal_from_file(file.stream)
         
-        # 步骤2: 调用外部HeartVoice API获取专业分析数据
+        # 步骤2: 调用外部HeartVoice API获取专业分析数据 (这部分保持不变)
         api_payload = {'ecgData': resampled_signal.tolist(), 'ecgSampleRate': TARGET_SAMPLING_RATE, 'method': 'FeatureDB'}
         response = requests.post(url=HEARTVOICE_API_URL, headers={'Content-Type': 'application/json'}, json=api_payload)
         response.raise_for_status()
@@ -81,14 +81,16 @@ def analyze_ecg():
         
         full_api_data = response_data_from_api.get('data', {})
         
-        # 步骤3: 创建会话并使用新的辅助函式存入 Redis
+        # 步骤3: 创建会话并存入 Redis
         session_id = str(uuid.uuid4())
         initial_session_data = {
             'status': 'generating_report',
             'full_analysis': full_api_data,
-            'report': None
+            'report': None,
+            # 【关键新增】将重采样后的 ECG 信号存入会话，供后续工具调用
+            'ecg_signal': resampled_signal.tolist() 
         }
-        set_session(session_id, initial_session_data) # <-- 使用 set_session 写入 Redis
+        set_session(session_id, initial_session_data)
         # 步骤4: 启动后台线程来异步生成报告
         report_thread = threading.Thread(
             target=_generate_report_and_update_status,

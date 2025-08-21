@@ -7,7 +7,10 @@ from app.config import ZHIPU_API_TOKEN, GLM_API_URL, GLM_MODEL_NAME
 # 例如 tool_get_specific_metric, tool_reset_session 等
 # 注意：原先的 tool_get_full_analysis_report 为方便演示，这里也只返回模拟内容
 from app.toolkit.knowledge import get_knowledge_for_prompt, get_flat_knowledge_base
-
+import httpx
+import os
+import uuid
+import sys
 def del_session(session_id):
     """從 Redis 刪除一個會話。"""
     redis_client.delete(session_id)
@@ -88,6 +91,107 @@ def tool_get_specific_metric(session_id: str, metric_name: str) -> str:
     else:
         return f"- 未能在您的数据中找到指标 {key_to_find} 的值。"
 
+# --- 这是全新的 run_mcp_analysis_tool 函数 ---
+def run_mcp_analysis_tool(session_id: str, method: str, filter_type: str = 'BandPass') -> str:
+    """
+    代理工具函數：透過HTTP請求呼叫在背景執行的MCP伺服器（最終正確版本）。
+    """
+    print(f"\n--- [HTTP Tool Calling] for session: {session_id} with method: '{method}' ---")
+    
+    session = get_session(session_id)
+    ecg_data = session.get('ecg_signal')
+    if not ecg_data:
+        return "錯誤：會話中缺少ECG訊號資料，無法進行分析。"
+
+    tool_name_map = {
+        "HeartAge": "predict_heart_age_from_file",
+        "LVEF": "estimate_lvef_from_file",
+        "FeatureDB": "extract_ecg_features_from_file",
+        "Reverse": "check_device_orientation_from_file",
+        "SignalQuality": "check_signal_quality_from_file",
+        "RespiratoryRate": "calculate_respiratory_rate_from_file",
+        "BeatAF": "analyze_atrial_fibrillation_from_file",
+        "ECGFM": "analyze_ecg_classification_from_file",
+        "BloodK": "estimate_blood_potassium_from_file",
+        "CAG": "estimate_cad_risk_from_file",
+        "GLS": "estimate_gls_from_file",
+        "RVEF": "estimate_rvef_from_file",
+        "BeatNSV": "classify_beats_nsv_from_file",
+        "SleepStage": "analyze_sleep_stage_from_file",
+        "QrsDetect-0": "detect_qrs_complex_from_file",
+        "STTC": "analyze_st_t_change_from_file",
+    }
+    
+    real_tool_name = tool_name_map.get(method)
+    if not real_tool_name:
+        return f"錯誤：未知的分析方法 '{method}'"
+    arguments = {
+
+        "ecg_data": ecg_data
+    }
+    if method not in ['HeartAge', 'RespiratoryRate']:
+        arguments['filter_type'] = filter_type
+    # 【核心修改】建構完全正確的酬載
+        mcp_request_payload = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": real_tool_name,
+                "arguments": {
+                    "ecg_data": ecg_data, # <--- 將 ecg_data 放在這裡"New York"
+                    "filter_type": filter_type, # <--- 將 filter_type 放在這裡
+                            }, # <--- 將包含所有參數的 kwargs 物件賦值到這裡
+            },
+            "id": str(uuid.uuid4()),
+        }
+    else:  
+                mcp_request_payload = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": real_tool_name,
+                "arguments": {
+                    "ecg_data": ecg_data, # <--- 將 ecg_data 放在這裡"New York"
+                            }, # <--- 將包含所有參數的 kwargs 物件賦值到這裡
+            },
+            "id": str(uuid.uuid4()),
+        }
+    mcp_server_url = "http://0.0.0.0:8123/mcp"
+    
+    try:
+        print(f"--- [HTTP Tool Calling] Sending request to {mcp_server_url} ---")
+        with httpx.Client(timeout=60.0) as client:
+            headers = { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" }
+            response = client.post(mcp_server_url, json=mcp_request_payload, headers=headers)
+            response.raise_for_status()
+            
+            response_text = response.text
+            
+            if not response_text:
+                return "MCP伺-服器執行成功，但未返回任何具體內容。"
+
+            if "data: " in response_text:
+                json_part = response_text.split("data: ", 1)[1]
+            else:
+                json_part = response_text
+
+            try:
+                response_data = json.loads(json_part)
+            except json.JSONDecodeError:
+                return f"MCP伺服器回應解析失敗：收到了非JSON格式的回應 '{json_part}'"
+
+            if response_data.get("result", {}).get("isError"):
+                error_text = response_data["result"]["content"][0]["text"]
+                return f"MCP工具執行失敗：{error_text}"
+
+            result_text = response_data.get("result", {}).get("content", [{}])[0].get("text", "未能從MCP伺服器獲取有效結果。")
+            
+            print(f"--- [HTTP Tool Calling] Received result: {result_text} ---")
+            return result_text
+    except httpx.RequestError as e:
+        return f"呼叫MCP伺服器時發生網路錯誤: {e}"
+    except Exception as e:
+        return f"呼叫MCP分析工具時發生未知錯誤: {e}"
 # ... 如果有更多tool函数，都放在这里
 
 # 工具箱的注册表
@@ -95,4 +199,6 @@ AVAILABLE_TOOLS = {
     "tool_get_full_analysis_report": tool_get_full_analysis_report,
     "tool_reset_session": tool_reset_session,
     "tool_get_specific_metric": tool_get_specific_metric,
+    'tool_run_specific_analysis': run_mcp_analysis_tool,
+    # ... 如果有更多tool函数，都放在这里
 }

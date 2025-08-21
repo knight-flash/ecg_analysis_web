@@ -45,6 +45,43 @@ def agent_endpoint():
         }
     ]
 
+    # ... (获取 session_id 和 user_prompt 的逻辑保持不变) ...
+    
+    # 【核心改造】定义一个通用的、面向所有分析任务的工具 Schema
+    tools_schema = [
+        # 您其他的工具，如 tool_get_full_analysis_report 可以保留
+        {"type": "function", "function": {"name": "tool_get_full_analysis_report", "description": "..."}},
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_run_specific_analysis",
+                "description": "当用户询问任何关于ECG的具体分析指标时（例如心率、LVEF、冠心病风险、睡眠分期等），调用此工具。你需要根据用户的问题，从下面的'method'列表中选择最匹配的一个分析方法。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "method": {
+                            "type": "string",
+                            "description": "要执行的具体分析方法的名称。",
+                            "enum": [
+                                "HeartAge", "Filter", "FeatureDB", "Reverse", 
+                                "SignalQuality", "RespiratoryRate", "BeatAF", "ECGFM", 
+                                "BloodK", "CAG", "GLS", "LVEF", "RVEF", 
+                                "BeatNSV", "SleepStage", "QrsDetect-0", "STTC"
+                            ]
+                        },
+                        "filter_type": {
+                            "type": "string",
+                            "description": "如果分析方法需要，指定滤波器类型。",
+                            "enum": ["BandPass", "MeanDecomposition"],
+                            "default": "BandPass"
+                        }
+                    },
+                    "required": ["method"]
+                }
+            }
+        }
+    ]
+
     # 【修改】构建包含知识库的、更强大的System Prompt
     knowledge_str = get_knowledge_for_prompt()
     system_prompt = (
@@ -66,41 +103,28 @@ def agent_endpoint():
         glm_response = get_glm_response(messages=messages, tools=tools_schema)
         choice = glm_response['choices'][0]
 
-        if choice['finish_reason'] == 'tool_calls':
-            tool_calls = choice['message']['tool_calls']
+        if choice.get('finish_reason') == 'tool_calls':
+            # 【逻辑简化】直接处理工具调用
+            tool_call = choice['message']['tool_calls'][0]
+            tool_name = tool_call['function']['name']
             
-            # --- 【新增】优化逻辑开始 ---
-            
-            # 1. 收集所有需要查询的指标名称，并自动去重
-            metrics_to_query = set()
-            for tool_call in tool_calls:
-                if tool_call['function']['name'] == 'tool_get_specific_metric':
-                    arguments = json.loads(tool_call['function']['arguments'])
-                    metric_name = arguments.get('metric_name')
-                    if metric_name:
-                        metrics_to_query.add(metric_name)
-
-            # 2. 如果识别出需要查询的指标，则统一调用一次查询逻辑
-            if metrics_to_query:
-                # 调用一个辅助函数来批量获取结果 (或者直接在此处实现)
-                # 这里我们直接实现
-                session_id = request.get_json().get('session_id')
-                results = []
-                for metric_name in sorted(list(metrics_to_query)): # 排序使输出稳定
-                    # 直接调用工具函数，因为它已经包含了查询单项指标的逻辑
-                    result_str = AVAILABLE_TOOLS['tool_get_specific_metric'](
-                        session_id=session_id, 
-                        metric_name=metric_name
-                    )
-                    results.append(result_str)
+            if tool_name in AVAILABLE_TOOLS:
+                arguments = json.loads(tool_call['function']['arguments'])
                 
-                final_response = f"根据您的提问，查询到以下最相关的指标信息：\n" + "\n".join(results)
-                return jsonify({"response": final_response, "type": "tool_result"})
+                # 为 session_id 添加到参数中
+                arguments['session_id'] = session_id
+                
+                # 执行我们的代理工具函数
+                result_str = AVAILABLE_TOOLS[tool_name](**arguments)
+                return jsonify({"response": result_str, "type": "tool_result"})
 
             # (可选) 处理其他类型的工具调用，例如报告生成
             elif tool_calls[0]['function']['name'] == 'tool_get_full_analysis_report':
                  result = AVAILABLE_TOOLS['tool_get_full_analysis_report'](session_id=session_id)
                  return jsonify({"response": result, "type": "tool_result"})
+
+            else:
+                return jsonify({"response": f"错误：模型尝试调用一个未知的工具 '{tool_name}'", "type": "error"})
             
             # --- 优化逻辑结束 ---
         
