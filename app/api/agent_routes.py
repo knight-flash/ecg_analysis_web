@@ -197,6 +197,7 @@ def agent_endpoint():
             
             # 1. 构建包含健康数据的系统提示
             # session_data = SESSIONS.get(session_id, {})
+            session_data = get_session(session_id)
             full_analysis = session_data.get('full_analysis', {})
             # 为了简洁，我们只提取部分核心数据作为上下文
             health_index = full_analysis.get('HealthIndex', {})
