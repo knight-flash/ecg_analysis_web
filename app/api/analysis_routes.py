@@ -9,7 +9,7 @@ from app.utils.data_processor import process_ecg_signal_from_file
 from app.state import get_session, set_session, update_session_status
 from app.config import HEARTVOICE_API_URL, TARGET_SAMPLING_RATE
 from app.services.zhipuai_client import get_glm_response
-
+from app.api.agent_routes import remove_think_block
 # 创建一个名为 'analysis' 的蓝图
 analysis_bp = Blueprint('analysis', __name__)
 
@@ -34,6 +34,7 @@ def _generate_report_and_update_status(session_id: str):
         # 在这里可以构建一个更详细的prompt，利用我们之前创建的知识库
         prompt = (
             "你是一名专业的心脏健康数据分析师HeartTalk。请根据以下提供的心电图（ECG）详细分析数据，"
+            f"当前的时间是{time.strftime('%Y-%m-%d %H:%M:%S')}，"
             "为用户生成一份专业、简洁且通俗易懂的健康总结报告。"
             "报告应分点阐述，并给出一个总体的健康建议。请使用Markdown格式化你的回答。\n\n"
             f"--- 分析数据摘要 ---\n{json.dumps(full_api_data, indent=2, ensure_ascii=False)}"
@@ -42,7 +43,7 @@ def _generate_report_and_update_status(session_id: str):
                # 2. 调用LLM服务
         report_data = get_glm_response(messages=[{"role": "user", "content": prompt}])
         report_text = report_data['choices'][0]['message']['content']
-        
+        report_text = remove_think_block(report_text)
         # 3. 【关键】使用新的辅助函式一次性更新状态和报告
         update_session_status(session_id, 'ready', report_content=report_text)
         

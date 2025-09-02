@@ -7,6 +7,33 @@ from app.config import ZHIPU_API_TOKEN, GLM_API_URL, GLM_MODEL_NAME
 import requests
 from app.toolkit.knowledge import get_knowledge_for_prompt
 agent_bp = Blueprint('agent', __name__)
+import re
+
+def remove_think_block(text: str) -> str:
+    """
+    使用正则表达式移除LLM输出中的 <think>...</think> 思考过程块。
+
+    Args:
+        text: 从LLM收到的原始 content 字符串。
+
+    Returns:
+        移除了 <think> 块并清理了前后多余空白的干净字符串。
+    """
+    if not isinstance(text, str):
+        return ""
+        
+    # 正则表达式模式：
+    # <think>  - 匹配开始标签
+    # .*?      - 非贪婪地匹配任何字符（包括换行符）
+    # </think> - 匹配结束标签
+    # \s* - 匹配</think>标签后可能存在的任意空白字符（包括换行）
+    pattern = r"<think>.*?</think>\s*"
+    
+    # re.DOTALL 标志让 '.' 可以匹配换行符，这对于多行的<think>块至关重要
+    sanitized_text = re.sub(pattern, "", text, flags=re.DOTALL)
+    
+    # 最后使用 strip() 移除结果字符串前后可能存在的空白
+    return sanitized_text.strip()
 
 def _create_polish_prompt(user_prompt: str, tool_result: str) -> str:
     """
@@ -149,45 +176,79 @@ def agent_endpoint():
         choice = glm_response['choices'][0]
 
         if choice.get('finish_reason') == 'tool_calls':
-            # 【逻辑简化】直接处理工具调用
-            tool_call = choice['message']['tool_calls'][0]
-            tool_name = tool_call['function']['name']
-            
-            if tool_name in AVAILABLE_TOOLS:
-                arguments = json.loads(tool_call['function']['arguments'])
-                
-                # 为 session_id 添加到参数中
-                arguments['session_id'] = session_id
-                
-                # --- 【核心修改】從這裡開始 ---
+            # --- 【针对新模型格式的修正逻辑】从这里开始 ---
 
-                # 1. 執行工具並獲取原始結果
-                print(f"--- [Agent]: Calling tool '{tool_name}' with args {arguments} ---")
-                raw_tool_result = AVAILABLE_TOOLS[tool_name](**arguments)
-                print(f"--- [Agent]: Got raw result: {raw_tool_result} ---")
+            # 1. 安全地获取 message 对象和 content 字符串
+            message = choice.get('message', {})
+            content_str = message.get('content', '')
+            tool_calls_list = None # 初始化 tool_calls_list
 
-                # 2. 建立用於潤色的提示詞
-                polish_prompt = _create_polish_prompt(user_prompt, raw_tool_result)
+            # 2. 检查 content 字符串中是否包含内嵌的JSON
+            # 我们通过寻找 "think" 标签的结束位置来定位JSON的开始
+            json_start_index = content_str.find('</think>')
+            if json_start_index != -1:
+                # 提取思维链之后的部分，这应该是JSON字符串
+                # 加2是为了跳过 \n 和 { 之前的空格
+                json_str_part = content_str[json_start_index + len('</think>'):].strip()
+                try:
+                    # 3. 解析内嵌的JSON字符串
+                    inner_data = json.loads(json_str_part)
+                    
+                    # 4. 从解析后的数据中，沿着 delta -> tool_calls 路径提取工具调用列表
+                    tool_calls_list = inner_data.get('delta', {}).get('tool_calls')
+                    print(f"--- [Agent DEBUG]: Successfully extracted tool_calls from inner JSON. ---")
 
-                # 3. 再次呼叫大模型進行潤色 (這次不帶工具)
-                print("--- [Agent]: Sending to LLM for polishing... ---")
-                polished_response = get_glm_response(messages=[{"role": "user", "content": polish_prompt}])
-                
-                # 提取潤色後的文字
-                polished_text = polished_response['choices'][0]['message']['content']
-
-                # 4. 將潤色後的結果回傳給前端
-                return jsonify({"response": polished_text, "type": "polished_text"})
-
-                # --- 【核心修改】到這裡結束 ---
-
-            # (可选) 处理其他类型的工具调用，例如报告生成
-            elif tool_calls[0]['function']['name'] == 'tool_get_full_analysis_report':
-                 result = AVAILABLE_TOOLS['tool_get_full_analysis_report'](session_id=session_id)
-                 return jsonify({"response": result, "type": "tool_result"})
-
+                except json.JSONDecodeError as e:
+                    print(f"--- [Agent ERROR]: Failed to decode inner JSON from content: {e} ---")
+                    return jsonify({"error": "AI模型返回了无法解析的工具调用格式。"}), 500
             else:
-                return jsonify({"response": f"错误：模型尝试调用一个未知的工具 '{tool_name}'", "type": "error"})
+                # 作为备用方案，如果格式变了，尝试从顶层直接获取（保持兼容性）
+                tool_calls_list = message.get('tool_calls')
+
+
+            # 5. 检查最终是否成功获取到 tool_calls_list
+            if not tool_calls_list:
+                print(f"--- [Agent ERROR]: Could not find 'tool_calls' in the response. Full message: {message} ---")
+                return jsonify({"error": "AI模型返回了异常的工具调用格式，未能找到工具调用信息。"}), 500
+
+            # --- 从这里开始，后续的逻辑与上一版的修正方案完全相同 ---
+            #    因为我们已经成功地将 tool_calls_list 提取出来了
+
+            tool_call = tool_calls_list[0]
+            tool_name = tool_call.get('function', {}).get('name')
+            
+            if not tool_name:
+                return jsonify({"error": "AI模型返回的工具调用中缺少函数名称。"}), 500
+
+            print(f"--- [Agent]: Model decided to call tool: '{tool_name}' ---")
+
+            if tool_name in AVAILABLE_TOOLS:
+                try:
+                    # 注意：这里的 arguments 也是一个JSON字符串，需要再次解析
+                    arguments_str = tool_call.get('function', {}).get('arguments', '{}')
+                    arguments = json.loads(arguments_str)
+                    arguments['session_id'] = session_id
+
+                    print(f"--- [Agent]: Calling tool '{tool_name}' with args {arguments} ---")
+                    raw_tool_result = AVAILABLE_TOOLS[tool_name](**arguments)
+                    print(f"--- [Agent]: Got raw result: {raw_tool_result} ---")
+
+                    polish_prompt = _create_polish_prompt(user_prompt, str(raw_tool_result))
+                    print("--- [Agent]: Sending to LLM for polishing... ---")
+                    polished_response = get_glm_response(messages=[{"role": "user", "content": polish_prompt}])
+                    polished_text = polished_response['choices'][0]['message']['content']
+                    polished_text = remove_think_block(polished_text)
+
+                    return jsonify({"response": polished_text, "type": "polished_text"})
+
+                except json.JSONDecodeError as e:
+                    return jsonify({"error": f"AI模型为工具 '{tool_name}' 提供了无效的参数格式: {e}"}), 500
+                except Exception as tool_exc:
+                    print(f"--- [Agent ERROR]: Tool '{tool_name}' execution failed: {tool_exc} ---")
+                    return jsonify({"error": f"执行工具 '{tool_name}' 时内部出错。"}), 500
+            else:
+                return jsonify({"response": f"错误：模型尝试调用一个未知的工具 '{tool_name}'", "type": "error"}), 500
+
             
             # --- 优化逻辑结束 ---
         
@@ -217,7 +278,7 @@ def agent_endpoint():
             chat_response.raise_for_status()
             chat_data = chat_response.json()
             
-            direct_answer = chat_data['choices'][0]['message']['content']
+            direct_answer = remove_think_block(chat_data['choices'][0]['message']['content'])
             return jsonify({"response": direct_answer, "type": "text"})
 
     except Exception as e:
