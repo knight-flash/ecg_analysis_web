@@ -9,6 +9,87 @@ from app.toolkit.knowledge import get_knowledge_for_prompt
 agent_bp = Blueprint('agent', __name__)
 import re
 
+def _get_formatted_tool_list_string(schema: list) -> str:
+    """
+    从 tools_schema 中解析出面向用户的、格式化的功能列表字符串。
+    【增强版】: 无论 description 字符串中是否有换行符，都能正确解析。
+    """
+    try:
+        analysis_tool_schema = next(
+            (tool for tool in schema if tool.get("function", {}).get("name") == "tool_run_specific_analysis"), 
+            None
+        )
+        if not analysis_tool_schema:
+            return "当前没有可用的具体分析功能。"
+
+        description_str = analysis_tool_schema.get("function", {}).get("description", "")
+        available_methods = analysis_tool_schema.get("function", {}).get("parameters", {}).get("properties", {}).get("method", {}).get("enum", [])
+        
+        descriptions_map = {}
+
+        # --- 【核心修改】 ---
+        # 使用正则表达式分割字符串。它会查找一个方法名（通常以大写字母开头）
+        # 后跟一个冒号的模式作为每个条目的起点。
+        # 例如，它会把 "HeartAge:...Filter:..." 分割成 ["HeartAge:...", "Filter:..."]
+        
+        # 为了更准确地匹配，我们直接用 enum 里的方法名来构建分割模式
+        # 这会生成一个像 (Filter|FeatureDB|Reverse|...) 这样的模式
+        split_pattern = '|'.join(available_methods)
+        # 使用 re.split 来分割，它会保留分割符
+        entries = re.split(f'({split_pattern})', description_str)
+        
+        # 将分割后的列表重新组合成 '方法名: 描述' 的形式
+        full_entries = []
+        for i in range(1, len(entries), 2):
+            # entries[i] 是方法名, entries[i+1] 是描述
+            full_entries.append(entries[i] + entries[i+1])
+
+        # --- 【修改结束】 ---
+
+        for line in full_entries: # 现在我们遍历的是正确分割后的条目
+            line = line.strip()
+            if not line:
+                continue
+            
+            parts = line.split(':', 1)
+            if len(parts) == 2:
+                method_name = parts[0].strip()
+                method_desc = parts[1].strip()
+                if method_name in available_methods:
+                    descriptions_map[method_name] = method_desc
+
+        formatted_lines = []
+        for method in available_methods:
+            if method in descriptions_map:
+                # 在每个条目后手动添加一个换行符，以增加间距
+                formatted_lines.append(f"- **{method}**: {descriptions_map[method]}\n")
+        
+        return "".join(formatted_lines) # 使用 "" 连接，因为我们已经在每行末尾加了\n
+
+    except Exception as e:
+        print(f"--- [ERROR] Failed to parse tool schema: {e} ---")
+        return "无法加载功能列表。"
+def _generate_fallback_response(schema: list) -> dict:
+    """
+    生成一个标准的、可直接 jsonify 的回退响应字典。
+    """
+    # 调用第一步的函数来获取功能列表
+    formatted_list_str = _get_formatted_tool_list_string(schema)
+    
+    # 构建最终的用户消息
+    final_message = (
+        "抱歉，我暂时还无法处理您的这个请求。\n\n"
+        "不过，您可以尝试以下我支持的核心功能：\n"
+        f"{formatted_list_str}"
+    )
+    
+    # 返回符合API规范的字典
+    return {
+        "response": final_message,
+        "type": "text"  # 使用'text'类型，因为这是一个普通的文本消息
+    }
+
+
 def remove_think_block(text: str) -> str:
     """
     使用正则表达式移除LLM输出中的 <think>...</think> 思考过程块。
@@ -43,10 +124,43 @@ def _create_polish_prompt(user_prompt: str, tool_result: str) -> str:
     prompt = (
         "你是一位精通健康数据解读的AI健康顾问 HeartTalk。\n"
         "你的任务是将下面提供的「原始分析结果」，用专业、简洁且温和的医生风格进行解读。\n\n"
-        "请按照以下指示处理：\n"
-        "1. 如果原始分析结果已包含完整回答（无【调试信息】），请直接使用该回答，并在结尾推荐相关健康功能。\n"
-        "2. 如果原始分析结果包含【调试信息：收到的原始API响应】或错误信息，请用医生风格进行专业解读和说明，不推荐功能。\n"
+        "请严格按照以下指示处理：\n"
+        "1. 如果原始分析结果已包含完整回答（无【调试信息】），请在解读的结尾，根据「功能推荐格式」推荐3个相关的后续分析功能，推荐的功能和完整回答里的提到的疾病或指标要相关。\n"
+        "2. 如果原始分析结果包含【调试信息】，请用医生风格进行专业解读和说明，如果有异常，请把异常信息略过，只分析没有异常的信息。\n"
         "3. 如果结果为空或无效，请明确告知用户并建议重新尝试。\n\n"
+
+        "--- 功能推荐格式 ---\n"
+        "当需要推荐功能时，必须严格遵循以下格式：\n"
+        "1. 在解读正文结束后，另起一个新段落。\n"
+        "2. 以“你可以问我：”作为这个新段落的开头。\n"
+        "3. 紧接着，使用Markdown无序列表（即在每句话前加 `- `）来列出推荐的问题。\n"
+        "4. 其中有一个是引导问这个是什么，一个是提供健康建议，后一个提供功能列表里与原始分析结果最相关的分析功能。\n"
+        "5. 每一个推荐的问题都是一个用户可以直接复制的、完整的句子，并且各占一行。\n\n"
+
+
+        "--- 可推荐的功能列表 (method list) ---\n"
+        # 这里可以保留或简化您的功能列表，因为它主要是给模型参考的
+        """
+                        1. HeartAge: 预测心脏年龄，评估心脏健康状况。
+                        2. Filter: 对ECG信号进行滤波处理，提高信号质量。
+                        3. FeatureDB: 提取ECG信号的全面生理特征指标，包括心率、HRV、健康指数等。
+                        4. Reverse: 检查ECG设备是否被反向佩戴（上下颠倒）。
+                        5. SignalQuality: 评估ECG信号的质量，判断其是否清晰、可用于分析。
+                        6. RespiratoryRate: 从ECG信号中估算呼吸率。
+                        7. BeatAF: 分析ECG信号中的每个心搏，判断其为房颤(Atrial Fibrillation)的概率。
+                        
+                        9. BloodK: 从ECG信号中估算血钾浓度。
+                        10. CAG: 从ECG信号中估算冠心病(Coronary Artery Disease)的风险概率。
+                        11. GLS: 从ECG信号中估算整体纵向应变(Global Longitudinal Strain)。
+                        12. LVEF: 从ECG信号中估算左心室射血分数(Left Ventricular Ejection Fraction)。
+                        13. RVEF: 从ECG信号中估算右心室射血分数(Right Ventricular Ejection Fraction)。
+                        14. BeatNSV: 对ECG信号中的每个心搏进行分类：正常(Normal), 室上性(Supraventricular), 或室性(Ventricular)。
+                       
+                        16. QrsDetect-0: 从ECG信号中检测QRS波群的位置（R波峰）。
+                        17. STTC: 分析ECG信号是否存在ST-T段改变。
+        """
+        "\n--- 功能列表结束 ---\n\n"
+        
         "--- 用户问题 ---\n"
         f"{user_prompt}\n\n"
         "--- 原始分析结果 ---\n"
@@ -113,18 +227,17 @@ def agent_endpoint():
                         5. SignalQuality: 评估ECG信号的质量，判断其是否清晰、可用于分析。
                         6. RespiratoryRate: 从ECG信号中估算呼吸率。
                         7. BeatAF: 分析ECG信号中的每个心搏，判断其为房颤(Atrial Fibrillation)的概率。
-                        8. ECGFM: 对ECG信号进行自动分类，返回多种心电异常情况的可能性。
+                        
                         9. BloodK: 从ECG信号中估算血钾浓度。
                         10. CAG: 从ECG信号中估算冠心病(Coronary Artery Disease)的风险概率。
                         11. GLS: 从ECG信号中估算整体纵向应变(Global Longitudinal Strain)。
                         12. LVEF: 从ECG信号中估算左心室射血分数(Left Ventricular Ejection Fraction)。
                         13. RVEF: 从ECG信号中估算右心室射血分数(Right Ventricular Ejection Fraction)。
                         14. BeatNSV: 对ECG信号中的每个心搏进行分类：正常(Normal), 室上性(Supraventricular), 或室性(Ventricular)。
-                        15. SleepStage: 分析ECG信号并进行睡眠分期（清醒、浅睡、深睡、快速眼动）。
+
                         16. QrsDetect-0: 从ECG信号中检测QRS波群的位置（R波峰）。
                         17. STTC: 分析ECG信号是否存在ST-T段改变。
-                        
-                        请根据用户的具体问题，选择最合适的分析方法。
+
                         """
                 
                 ,
@@ -171,60 +284,48 @@ def agent_endpoint():
         {"role": "user", "content": user_prompt}
     ]
 
+
     try:
         glm_response = get_glm_response(messages=messages, tools=tools_schema)
         choice = glm_response['choices'][0]
 
         if choice.get('finish_reason') == 'tool_calls':
-            # --- 【针对新模型格式的修正逻辑】从这里开始 ---
-
-            # 1. 安全地获取 message 对象和 content 字符串
             message = choice.get('message', {})
             content_str = message.get('content', '')
-            tool_calls_list = None # 初始化 tool_calls_list
-
-            # 2. 检查 content 字符串中是否包含内嵌的JSON
-            # 我们通过寻找 "think" 标签的结束位置来定位JSON的开始
+            tool_calls_list = None
+            
+            # (解析 content_str 以获取 tool_calls_list 的逻辑保持不变)
             json_start_index = content_str.find('</think>')
             if json_start_index != -1:
-                # 提取思维链之后的部分，这应该是JSON字符串
-                # 加2是为了跳过 \n 和 { 之前的空格
                 json_str_part = content_str[json_start_index + len('</think>'):].strip()
                 try:
-                    # 3. 解析内嵌的JSON字符串
                     inner_data = json.loads(json_str_part)
-                    
-                    # 4. 从解析后的数据中，沿着 delta -> tool_calls 路径提取工具调用列表
                     tool_calls_list = inner_data.get('delta', {}).get('tool_calls')
                     print(f"--- [Agent DEBUG]: Successfully extracted tool_calls from inner JSON. ---")
-
-                except json.JSONDecodeError as e:
-                    print(f"--- [Agent ERROR]: Failed to decode inner JSON from content: {e} ---")
-                    return jsonify({"error": "AI模型返回了无法解析的工具调用格式。"}), 500
+                except json.JSONDecodeError:
+                    # 【修改点B】如果内嵌JSON解析失败，也触发回退
+                    print(f"--- [Agent WARNING]: Failed to decode inner JSON from content. ---")
+                    return jsonify(_generate_fallback_response(tools_schema))
             else:
-                # 作为备用方案，如果格式变了，尝试从顶层直接获取（保持兼容性）
                 tool_calls_list = message.get('tool_calls')
 
-
-            # 5. 检查最终是否成功获取到 tool_calls_list
             if not tool_calls_list:
                 print(f"--- [Agent ERROR]: Could not find 'tool_calls' in the response. Full message: {message} ---")
-                return jsonify({"error": "AI模型返回了异常的工具调用格式，未能找到工具调用信息。"}), 500
-
-            # --- 从这里开始，后续的逻辑与上一版的修正方案完全相同 ---
-            #    因为我们已经成功地将 tool_calls_list 提取出来了
+                return jsonify(_generate_fallback_response(tools_schema)) # 也可以使用回退
 
             tool_call = tool_calls_list[0]
             tool_name = tool_call.get('function', {}).get('name')
             
             if not tool_name:
-                return jsonify({"error": "AI模型返回的工具调用中缺少函数名称。"}), 500
+                # 在服务器端记录详细的错误日志，用于调试
+                print(f"--- [Agent WARNING]: Model returned a tool call with a missing function name. Full tool_call: {tool_call} ---")
+                # 向用户返回统一的、友好的回退响应
+                return jsonify(_generate_fallback_response(tools_schema))
 
             print(f"--- [Agent]: Model decided to call tool: '{tool_name}' ---")
 
             if tool_name in AVAILABLE_TOOLS:
                 try:
-                    # 注意：这里的 arguments 也是一个JSON字符串，需要再次解析
                     arguments_str = tool_call.get('function', {}).get('arguments', '{}')
                     arguments = json.loads(arguments_str)
                     arguments['session_id'] = session_id
@@ -241,16 +342,20 @@ def agent_endpoint():
 
                     return jsonify({"response": polished_text, "type": "polished_text"})
 
+                # 【修改点B】模型提供的参数是无效的JSON
                 except json.JSONDecodeError as e:
-                    return jsonify({"error": f"AI模型为工具 '{tool_name}' 提供了无效的参数格式: {e}"}), 500
+                    print(f"--- [Agent WARNING]: Model provided invalid JSON for tool '{tool_name}': {e} ---")
+                    return jsonify(_generate_fallback_response(tools_schema))
+
+                # 【修改点C】工具执行过程中失败
                 except Exception as tool_exc:
                     print(f"--- [Agent ERROR]: Tool '{tool_name}' execution failed: {tool_exc} ---")
-                    return jsonify({"error": f"执行工具 '{tool_name}' 时内部出错。"}), 500
-            else:
-                return jsonify({"response": f"错误：模型尝试调用一个未知的工具 '{tool_name}'", "type": "error"}), 500
-
+                    return jsonify(_generate_fallback_response(tools_schema))
             
-            # --- 优化逻辑结束 ---
+            # 【修改点A】模型尝试调用未知的工具
+            else:
+                print(f"--- [Agent WARNING]: Model tried to call unknown tool: '{tool_name}' ---")
+                return jsonify(_generate_fallback_response(tools_schema))
         
         else:
             # 【修改】情况B: 上下文感知闲聊
