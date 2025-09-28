@@ -156,7 +156,7 @@ def run_mcp_analysis_tool(session_id: str, method: str, filter_type: str = 'Band
             },
             "id": str(uuid.uuid4()),
         }
-    mcp_server_url = "http://0.0.0.0:8123/mcp"
+    mcp_server_url = "http://82.156.205.186:8123/mcp"
     
     try:
         print(f"--- [HTTP Tool Calling] Sending request to {mcp_server_url} ---")

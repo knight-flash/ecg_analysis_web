@@ -134,7 +134,7 @@ def _create_polish_prompt(user_prompt: str, tool_result: str) -> str:
         "1. 在解读正文结束后，另起一个新段落。\n"
         "2. 以“你可以问我：”作为这个新段落的开头。\n"
         "3. 紧接着，使用Markdown无序列表（即在每句话前加 `- `）来列出推荐的问题。\n"
-        "4. 其中有一个是引导问这个是什么，一个是提供健康建议，后一个提供功能列表里与原始分析结果最相关的分析功能。\n"
+        "4. 其中有一个是引导问这个是什么，一个是提供健康建议，后一个提供功能列表里与原始分析结果最相关的分析功能（但不能是已经使用的方法）。\n"
         "5. 每一个推荐的问题都是一个用户可以直接复制的、完整的句子，并且各占一行。\n\n"
 
 
@@ -220,23 +220,23 @@ def agent_endpoint():
                         """
                         当用户询问任何关于ECG的具体分析指标时（例如心率、LVEF、冠心病风险、睡眠分期等），调用此工具。你需要根据用户的问题，从下面的'method'列表中选择最匹配的一个分析方法：
                         
-                        1. HeartAge: 预测心脏年龄，评估心脏健康状况。
-                        2. Filter: 对ECG信号进行滤波处理，提高信号质量。
-                        3. FeatureDB: 提取ECG信号的全面生理特征指标，包括心率、HRV、健康指数等。
-                        4. Reverse: 检查ECG设备是否被反向佩戴（上下颠倒）。
-                        5. SignalQuality: 评估ECG信号的质量，判断其是否清晰、可用于分析。
-                        6. RespiratoryRate: 从ECG信号中估算呼吸率。
-                        7. BeatAF: 分析ECG信号中的每个心搏，判断其为房颤(Atrial Fibrillation)的概率。
-                        
-                        9. BloodK: 从ECG信号中估算血钾浓度。
-                        10. CAG: 从ECG信号中估算冠心病(Coronary Artery Disease)的风险概率。
-                        11. GLS: 从ECG信号中估算整体纵向应变(Global Longitudinal Strain)。
-                        12. LVEF: 从ECG信号中估算左心室射血分数(Left Ventricular Ejection Fraction)。
-                        13. RVEF: 从ECG信号中估算右心室射血分数(Right Ventricular Ejection Fraction)。
-                        14. BeatNSV: 对ECG信号中的每个心搏进行分类：正常(Normal), 室上性(Supraventricular), 或室性(Ventricular)。
+                        HeartAge: 预测心脏年龄，评估心脏健康状况。
+                        Filter: 对ECG信号进行滤波处理，提高信号质量。
+                        FeatureDB: 提取ECG信号的全面生理特征指标，包括心率、HRV、健康指数等。
+                        Reverse: 检查ECG设备是否被反向佩戴（上下颠倒）。
+                        SignalQuality: 评估ECG信号的质量，判断其是否清晰、可用于分析。
+                        RespiratoryRate: 从ECG信号中估算呼吸率。
+                        BeatAF: 分析ECG信号中的每个心搏，判断其为房颤(Atrial Fibrillation)的概率。
+                                
+                        BloodK: 从ECG信号中估算血钾浓度。
+                        CAG: 从ECG信号中估算冠心病(Coronary Artery Disease)的风险概率。
+                        GLS: 从ECG信号中估算整体纵向应变(Global Longitudinal Strain)。
+                        LVEF: 从ECG信号中估算左心室射血分数(Left Ventricular Ejection Fraction)。
+                        RVEF: 从ECG信号中估算右心室射血分数(Right Ventricular Ejection Fraction)。
+                        BeatNSV: 对ECG信号中的每个心搏进行分类：正常(Normal), 室上性(Supraventricular), 或室性(Ventricular)。
 
-                        16. QrsDetect-0: 从ECG信号中检测QRS波群的位置（R波峰）。
-                        17. STTC: 分析ECG信号是否存在ST-T段改变。
+                        QrsDetect-0: 从ECG信号中检测QRS波群的位置（R波峰）。
+                        STTC: 分析ECG信号是否存在ST-T段改变。
 
                         """
                 
@@ -340,7 +340,23 @@ def agent_endpoint():
                     polished_text = polished_response['choices'][0]['message']['content']
                     polished_text = remove_think_block(polished_text)
 
-                    return jsonify({"response": polished_text, "type": "polished_text"})
+                    split_parts = polished_text.split('你可以问我：')
+                    core_text = split_parts[0].strip()  # 核心说明文本（去空白）
+                    question_part = split_parts[1]  # 问题列表部分
+
+                    # 步骤2：提取三个问题
+                    extracted_questions = []
+                    for line in question_part.split('\n'):
+                        line_trimmed = line.strip()
+                        if line_trimmed.startswith('- '):  # 筛选问题行
+                            extracted_questions.append(line_trimmed.replace('- ', ''))
+
+                    if len(extracted_questions)==0:
+                        return jsonify(
+                            {"response": polished_text, "type": "polished_text"})
+                    else:
+                        return jsonify(
+                            {"response": core_text, "suggestion": extracted_questions, "type": "polished_text"})
 
                 # 【修改点B】模型提供的参数是无效的JSON
                 except json.JSONDecodeError as e:
@@ -370,7 +386,26 @@ def agent_endpoint():
             features = full_analysis.get('Features', {})
             context_summary = {**features, **health_index}
             
-            system_prompt = f"你是一名专业的健康顾问。请根据以下用户的已知健康数据摘要，来回答用户的问题。摘要：{context_summary}"
+            # system_prompt = f"你是一名专业的健康顾问。请根据以下用户的已知健康数据摘要，来回答用户的问题。摘要：{context_summary}"
+
+            system_prompt = f"""
+            你是一名专业的健康顾问。请根据以下用户的已知健康数据摘要，来回答用户的问题。【摘要】{context_summary}
+
+            请按以下要求处理：
+            1. 回答用户提出的问题：
+               - 针对用户提出的问题回答内容尽可能多一些
+            2. 回答用户问题后，基于上述摘要生成3个健康相关问题，需严格满足：
+               - 紧扣摘要具体数据，不编造信息；
+               - 每个问题长度6~8个字，简洁明确；
+               - 方向可覆盖指标解读、健康建议、复查提示等。
+
+            【输出格式要求】
+            严格按以下结构输出，不添加任何额外文字：
+            用户问题回答：[针对用户问题的具体回复]
+            问题1：[6~8个字的问题]
+            问题2：[6~8个字的问题]
+            问题3：[6~8个字的问题]
+            """
             
             # 2. 发起第二次、不带工具的LLM调用
             contextual_messages = [
@@ -382,9 +417,21 @@ def agent_endpoint():
             chat_response = requests.post(GLM_API_URL, headers={'Authorization': f'Bearer {ZHIPU_API_TOKEN}'}, json=chat_payload)
             chat_response.raise_for_status()
             chat_data = chat_response.json()
+
             
             direct_answer = remove_think_block(chat_data['choices'][0]['message']['content'])
-            return jsonify({"response": direct_answer, "type": "text"})
+
+            answer = direct_answer.split("用户问题回答：")[1].split("问题1：")[0].strip()
+
+            # 提取3个问题
+            questions = []
+            for line in direct_answer.strip().split("\n"):
+                if line.startswith("问题"):
+                    question = line.split("：", 1)[1].strip()
+                    questions.append(question)
+
+
+            return jsonify({"response": answer,"suggestion":questions, "type": "text"})
 
     except Exception as e:
         print(f"Agent-GLM交互出错: {e}")

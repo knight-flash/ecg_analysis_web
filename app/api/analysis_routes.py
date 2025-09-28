@@ -1,13 +1,19 @@
+import base64
+import io
 import uuid
 import time
 import threading
+
+import numpy as np
 import requests
 from flask import Blueprint, request, jsonify
 import json
+from PIL import Image
+
 # 从我们自己的模块中导入所需的内容
 from app.utils.data_processor import process_ecg_signal_from_file
 from app.state import get_session, set_session, update_session_status
-from app.config import HEARTVOICE_API_URL, TARGET_SAMPLING_RATE
+from app.config import HEARTVOICE_API_URL, TARGET_SAMPLING_RATE, ECGECHO_API_URL
 from app.services.zhipuai_client import get_glm_response
 from app.api.agent_routes import remove_think_block
 # 创建一个名为 'analysis' 的蓝图
@@ -72,6 +78,45 @@ def _generate_report_and_update_status(session_id: str):
         update_session_status(session_id, 'error', report_content=error_report)
 
 
+def video_tensor_to_gif_base64(video_tensor, duration=125, fps=8):
+    # 1. 转 numpy 并调整维度
+    video_np = np.array(video_tensor)
+    video_np = np.squeeze(video_np, axis=0)
+    video_np = np.transpose(video_np, (1, 2, 3, 0))  # (C,T,H,W)->(T,H,W,C)
+
+    num_frames = video_np.shape[0]
+
+    # 2. 归一化
+    pixel_min, pixel_max = video_np.min(), video_np.max()
+    if pixel_max != pixel_min:
+        video_np = (video_np - pixel_min) / (pixel_max - pixel_min)
+    else:
+        video_np = np.clip(video_np, 0, 1)
+
+    # 3. 把每一帧转成 PIL.Image
+    frames = []
+    for i in range(num_frames):
+        frame = (video_np[i] * 255).astype(np.uint8)  # 还原到 0-255
+        frames.append(Image.fromarray(frame))
+
+    # 4. 存到 BytesIO
+    buf = io.BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration,
+        loop=0
+    )
+    buf.seek(0)
+
+    # 5. 转成 Base64 字符串
+    gif_base64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    buf.close()
+
+    return gif_base64
+
 @analysis_bp.route('/analyze', methods=['POST'])
 def analyze_ecg():
     """
@@ -97,7 +142,18 @@ def analyze_ecg():
             raise Exception(f"HeartVoice API返回错误: {response_data_from_api.get('msg')}")
         
         full_api_data = response_data_from_api.get('data', {})
-        
+
+        #步骤2.1: 调用外部ECGECHO API获取心脏超声gif
+        api_payload_ecgecho = {'ecgData': resampled_signal.tolist(), 'ecgSampleRate': TARGET_SAMPLING_RATE}
+        response_ecgecho = requests.post(url=ECGECHO_API_URL, headers={'Content-Type': 'application/json'}, json=api_payload_ecgecho)
+        response_ecgecho.raise_for_status()
+        response_data_from_ecgecho = response_ecgecho.json()
+
+
+        gif_binary=video_tensor_to_gif_base64(response_data_from_ecgecho['ECG-ECHO'])
+
+
+
         # 步骤3: 创建会话并存入 Redis
         session_id = str(uuid.uuid4())
         initial_session_data = {
@@ -132,6 +188,7 @@ def analyze_ecg():
             'session_id': session_id,
             'status': 'generating_report',
             'waveform': playback_waveform.tolist(),
+            'gif_binary':gif_binary,
             'initialAnalysis': {k: (float(v) if v is not None and not isinstance(v, str) else v) for k, v in dashboard_metrics.items()},
         })
 

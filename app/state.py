@@ -5,7 +5,7 @@ import json # 我們需要 json 來序列化和反序列化 Python 字典
 # decode_responses=True 是一個重要的設定，它會自動將 Redis 回傳的 bytes 解碼為 utf-8 字串
 redis_client = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
 
-def set_session(session_id, data, expiration_seconds=3600):
+def set_session(session_id, data, expiration_seconds=7200):
     """
     將會話資料序列化為 JSON 字串並存入 Redis，設定一小時過期時間。
     """
